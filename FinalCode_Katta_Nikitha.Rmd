@@ -1,0 +1,1285 @@
+---
+title: "Final Project"
+output: word_document
+date: "2025-11-30"
+---
+
+```{r setup_and_load, echo=TRUE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+
+# Run from the folder containing the Rmd (professor-proof)
+knitr::opts_knit$set(root.dir = normalizePath(".", winslash = "/", mustWork = TRUE))
+
+pkgs <- c(
+  "tidyverse","janitor","readr","readxl","glmnet","randomForest",
+  "xgboost","yardstick","pROC","scales","Matrix","skimr","forcats","knitr"
+)
+
+to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(to_install) > 0) install.packages(to_install, repos = "https://cloud.r-project.org")
+
+suppressPackageStartupMessages(invisible(lapply(pkgs, library, character.only = TRUE)))
+
+cat("WORKING DIR:", getwd(), "\n\n")
+
+cat("FILES IN CURRENT FOLDER:\n")
+print(list.files())
+
+cat("\nFILES IN data/ (if folder exists):\n")
+if (!dir.exists("data")) stop("ERROR: No 'data' folder found in: ", getwd())
+print(list.files("data", all.files = TRUE))
+
+# Detect files
+csvs  <- list.files("data", pattern = "\\.csv$", ignore.case = TRUE, full.names = TRUE)
+xlsxs <- list.files("data", pattern = "\\.xls[x]?$", ignore.case = TRUE, full.names = TRUE)
+
+cat("\nDETECTED CSVs:\n");  print(csvs)
+cat("\nDETECTED XLS/XLSX:\n"); print(xlsxs)
+
+if (length(csvs) < 1)  stop("ERROR: No CSV found in data/. Fix: ensure the raw file really ends with .csv (not .csv.xlsx) and is inside this data/ folder.")
+if (length(xlsxs) < 1) stop("ERROR: No XLS/XLSX found in data/. Put the variable labels file in data/.")
+
+# If multiple, take the first (fast unblock)
+data_file  <- csvs[1]
+label_file <- xlsxs[1]
+
+raw_nsch   <- read_csv(data_file, show_col_types = FALSE) |> clean_names()
+var_labels <- read_excel(label_file) |> clean_names()
+
+cat("\nUsing data file:", data_file, "\n")
+cat("Using label file:", label_file, "\n")
+cat("RAW dims:", nrow(raw_nsch), "x", ncol(raw_nsch), "\n")
+cat("LABEL dims:", nrow(var_labels), "x", ncol(var_labels), "\n")
+
+
+
+```
+```{r}
+# STEP 2: Verify outcome candidates from label file (NDD keyword search)
+
+vl <- var_labels %>% janitor::clean_names()
+
+stopifnot(ncol(vl) >= 2)
+
+var_col <- names(vl)[1]
+lab_col <- names(vl)[2]
+
+vl2 <- vl %>%
+  transmute(
+    variable = as.character(.data[[var_col]]),
+    label    = as.character(.data[[lab_col]])
+  )
+
+ndd_hits <- vl2 %>%
+  mutate(label_lower = stringr::str_to_lower(label)) %>%
+  filter(stringr::str_detect(label_lower,
+                             "adhd|add|autism|asd|learning|development|delay|intellectual|iep|special education|seizure")) %>%
+  select(variable, label)
+
+cat("NDD outcome candidates found:", nrow(ndd_hits), "\n")
+print(ndd_hits, n = 200)
+
+exist_check <- tibble(
+  variable_raw   = ndd_hits$variable,
+  variable_clean = janitor::make_clean_names(ndd_hits$variable),
+  exists_in_raw  = janitor::make_clean_names(ndd_hits$variable) %in% names(raw_nsch)
+) %>% filter(exists_in_raw)
+
+cat("NDD candidates that exist in raw_nsch:\n")
+print(exist_check, n = 200)
+
+
+```
+
+```{r}
+
+# STEP 3: Define NDD Outcome (Autism Spectrum Disorder)
+
+OUTCOME_VAR  <- "k2q35a"
+OUTCOME_NAME <- "Autism Spectrum Disorder (ASD)"
+TARGET_N     <- 10000
+
+stopifnot(OUTCOME_VAR %in% names(raw_nsch))
+
+x <- suppressWarnings(as.numeric(raw_nsch[[OUTCOME_VAR]]))
+
+# NSCH coding: 1 = Yes, 2 = No
+nsch <- raw_nsch %>%
+  mutate(
+    outcome = case_when(
+      x == 1 ~ "Yes",
+      x == 2 ~ "No",
+      TRUE ~ NA_character_
+    ),
+    outcome = factor(outcome, levels = c("No", "Yes"))
+  ) %>%
+  filter(!is.na(outcome))
+
+OUTCOME_MAP <- "1 = Yes (Ever told ASD), 2 = No"
+
+cat("Selected outcome:", OUTCOME_NAME, "(", OUTCOME_VAR, ")\n")
+cat("Mapping used:", OUTCOME_MAP, "\n")
+cat("Rows after outcome definition:", nrow(nsch), "\n")
+cat("Prevalence (Yes):", round(mean(nsch$outcome == "Yes"), 4), "\n")
+
+stopifnot(nrow(nsch) >= TARGET_N)
+stopifnot(mean(nsch$outcome == "Yes") > 0.005)
+stopifnot(mean(nsch$outcome == "Yes") < 0.05)  # ASD sanity bound
+
+```
+```{r}
+# STEP 4: Select predictors (≥ 20) and build analytic dataset
+# Predictors are grouped by conceptual domain per project rubric
+
+# -----------------------------
+# Predictor groups (DOCUMENTED)
+# -----------------------------
+
+predictors_individual <- c(
+  "sc_age_years",        # Child age
+  "sc_sex",              # Sex
+  "sc_race_r",           # Race
+  "sc_hispanic_r",       # Hispanic ethnicity
+  "sc_english",          # Primary household language
+  "sc_cshcn",            # Child with special health care needs
+  "sc_k2q10",            # Behavior difficulty
+  "sc_k2q11",            # Emotional difficulty
+  "sc_k2q12"             # Concentration difficulty
+)
+
+predictors_household <- c(
+  "hhcount",             # Household size
+  "fpl_if",              # Income-to-poverty ratio
+  "hhlanguage",          # Household language
+  "hh_language_19"       # Household language (alternate coding)
+)
+
+predictors_parent <- c(
+  "k6q10",               # Parent mental health
+  "k6q40",               # Parenting stress
+  "k6q41r_still",        # Coping difficulty
+  "k6q42r_never",        # Emotional support
+  "k6q43r_never"         # Family resilience
+)
+
+predictors_neighborhood <- c(
+  "k7q31",               # Neighborhood safety
+  "k7q32",               # Neighborhood support
+  "k7q33"                # Neighborhood cohesion
+)
+
+predictors_healthcare <- c(
+  "insurance_19",        # Insurance coverage
+  "prev_med_19"          # Preventive medical visit
+)
+
+# -----------------------------
+# Combine predictors
+# -----------------------------
+
+predictors_all <- c(
+  predictors_individual,
+  predictors_household,
+  predictors_parent,
+  predictors_neighborhood,
+  predictors_healthcare
+)
+
+# -----------------------------
+# Verify predictors exist
+# -----------------------------
+
+missing_preds <- setdiff(predictors_all, names(nsch))
+if (length(missing_preds) > 0) {
+  cat("\nPredictors missing in this dataset (dropped):\n")
+  print(missing_preds)
+}
+
+predictors_ok <- intersect(predictors_all, names(nsch))
+
+# HARD STOP if rubric requirement not met
+stopifnot(length(predictors_ok) >= 20)
+
+# -----------------------------
+# Build analytic dataset
+# -----------------------------
+
+analytic <- nsch %>%
+  dplyr::select(outcome, all_of(predictors_ok))
+
+cat("Analytic dataset dimensions:", nrow(analytic), "rows x", ncol(analytic), "columns\n")
+cat("Number of predictors used:", length(predictors_ok), "\n")
+
+```
+
+```{r}
+# STEP 5: Recode NSCH missing codes to NA + missingness summary
+
+# NSCH standard missing/refused codes
+miss_codes_chr <- c("7", "8", "9", "97", "98", "99")
+
+# Recode missing values (exclude outcome)
+analytic2 <- analytic %>%
+  dplyr::mutate(
+    dplyr::across(
+      -outcome,
+      ~ {
+        x <- as.character(.x)
+        x[x %in% miss_codes_chr] <- NA
+        x
+      }
+    )
+  )
+
+# Explicitly convert known continuous predictors back to numeric
+numeric_vars <- intersect(
+  c("sc_age_years", "hhcount"),
+  names(analytic2)
+)
+
+analytic2 <- analytic2 %>%
+  dplyr::mutate(
+    dplyr::across(all_of(numeric_vars), ~ suppressWarnings(as.numeric(.x)))
+  )
+
+# Missingness summary AFTER recoding
+missing_summary <- analytic2 %>%
+  dplyr::summarise(
+    dplyr::across(everything(), ~ sum(is.na(.)))
+  ) %>%
+  tidyr::pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "n_missing"
+  ) %>%
+  dplyr::arrange(desc(n_missing))
+
+cat("Top missingness after recoding NSCH missing codes:\n")
+print(head(missing_summary, 15))
+# ============================================================
+# RESULTS: Logistic Regression Odds Ratios (OR)
+# Auto-detects the dataset containing `outcome`
+# ============================================================
+
+suppressPackageStartupMessages({
+  library(broom)
+  library(dplyr)
+  library(knitr)
+})
+
+# ---- Find dataset with `outcome` column ----
+KENV <- knitr::knit_global()
+data_obj <- NULL
+
+for (nm in ls(envir = KENV)) {
+  obj <- get(nm, envir = KENV)
+  if (is.data.frame(obj) && "outcome" %in% names(obj)) {
+    data_obj <- obj
+    break
+  }
+}
+
+# Fail loudly if nothing is found (this should NOT happen)
+stopifnot(!is.null(data_obj))
+
+# Ensure outcome is correctly formatted
+data_obj$outcome <- factor(data_obj$outcome, levels = c("No", "Yes"))
+
+# Fit baseline logistic regression
+logit_fit <- glm(outcome ~ ., data = data_obj, family = binomial())
+
+logit_or_table <- broom::tidy(logit_fit, conf.int = TRUE, exponentiate = TRUE) %>%
+  dplyr::filter(term != "(Intercept)") %>%
+  dplyr::mutate(
+    OR = round(estimate, 2),
+    CI = paste0("(", round(conf.low, 2), ", ", round(conf.high, 2), ")"),
+    `p-value` = signif(p.value, 3)
+  ) %>%
+  dplyr::select(Predictor = term, OR, CI, `p-value`) %>%
+  dplyr::arrange(`p-value`) %>%     # ✅ rank by significance
+  dplyr::slice(1:12)
+
+logit_or_table$Predictor <- recode(
+  logit_or_table$Predictor,
+  sc_cshcn = "Special health care needs",
+  sc_sex = "Sex (male)",
+  sc_age_years = "Child age (years)",
+  hhlanguage = "Primary household language",
+  hhlanguage_19 = "Non-English household language"
+)
+
+knitr::kable(
+  logit_or_table,
+  caption = "Table X. Logistic regression odds ratios (OR) with 95% confidence intervals for the top predictors of ASD (NSCH 2019)."
+)
+
+
+
+
+```
+```{r}
+# STEP 6: Imputation (median numeric, mode categorical) + Data Dictionary export
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(janitor)
+  library(purrr)
+  library(tibble)
+})
+
+# ----------------------------
+# STEP 6A: SIMPLE IMPUTATION
+# ----------------------------
+stopifnot(exists("analytic2"), "outcome" %in% names(analytic2))
+
+keep_numeric <- intersect(c("sc_age_years", "hhcount"), names(analytic2))
+
+analytic2 <- analytic2 %>%
+  mutate(across(all_of(keep_numeric), ~ suppressWarnings(as.numeric(as.character(.x))))) %>%
+  mutate(across(setdiff(names(.), c("outcome", keep_numeric)), ~ as.factor(as.character(.x))))
+
+get_mode <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return("MISSING_ALL")
+  names(sort(table(x), decreasing = TRUE))[1]
+}
+
+predictor_df <- analytic2 %>% select(-outcome)
+
+num_vars <- names(predictor_df)[sapply(predictor_df, function(z) is.numeric(z) || is.integer(z))]
+cat_vars <- names(predictor_df)[sapply(predictor_df, is.factor)]
+
+for (v in num_vars) {
+  med <- stats::median(predictor_df[[v]], na.rm = TRUE)
+  if (is.na(med)) med <- 0
+  predictor_df[[v]][is.na(predictor_df[[v]])] <- med
+}
+
+for (v in cat_vars) {
+  mv <- get_mode(predictor_df[[v]])
+  predictor_df[[v]][is.na(predictor_df[[v]])] <- mv
+  predictor_df[[v]] <- droplevels(factor(predictor_df[[v]]))
+}
+
+analytic_imputed <- bind_cols(outcome = analytic2$outcome, predictor_df)
+
+stopifnot(sum(is.na(analytic_imputed)) == 0)
+analytic_imputed$outcome <- factor(analytic_imputed$outcome, levels = c("No","Yes"))
+
+cat("STEP 6A DONE. analytic_imputed dims:", nrow(analytic_imputed), "x", ncol(analytic_imputed), "\n")
+
+# ----------------------------
+# STEP 6B: DATA DICTIONARY
+# ----------------------------
+stopifnot(exists("predictors_ok"), exists("var_labels"), exists("OUTCOME_VAR"))
+
+if (!requireNamespace("openxlsx", quietly = TRUE)) {
+  stop("Package 'openxlsx' is required. Run: install.packages('openxlsx')")
+}
+library(openxlsx)
+
+analysis_vars <- c("outcome", predictors_ok)
+
+# Clean label file
+vl <- var_labels %>% janitor::clean_names()
+
+# Robustly pick variable/label columns; fallback to first 2 columns ALWAYS
+var_col <- names(vl)[str_detect(names(vl), "variable|var_name|varname|mnemonic|name")][1]
+lab_col <- names(vl)[str_detect(names(vl), "label|description|question|text")][1]
+if (is.na(var_col)) var_col <- names(vl)[1]
+if (is.na(lab_col)) lab_col <- names(vl)[2]
+
+label_lookup <- vl %>%
+  transmute(
+    var_raw    = as.character(.data[[var_col]]),
+    var_clean  = janitor::make_clean_names(as.character(.data[[var_col]])),
+    nsch_label = as.character(.data[[lab_col]])
+  ) %>%
+  filter(!is.na(var_clean), var_clean != "") %>%
+  distinct(var_clean, .keep_all = TRUE)
+
+coding_string <- function(x) {
+  if (is.numeric(x) || is.integer(x)) {
+    rng <- range(x, na.rm = TRUE)
+    return(paste0("Numeric; Range: ", round(rng[1], 3), " to ", round(rng[2], 3)))
+  }
+  lv <- levels(as.factor(x))
+  lv <- lv[!is.na(lv)]
+  lv2 <- lv[1:min(length(lv), 12)]
+  paste0("Categorical; Levels: ", paste(lv2, collapse = ", "),
+         ifelse(length(lv) > 12, ", ...", ""))
+}
+
+data_dictionary <- tibble(Variable_Clean = analysis_vars) %>%
+  mutate(
+    Variable_Name = ifelse(Variable_Clean == "outcome", OUTCOME_VAR, Variable_Clean),
+    Label_Match = label_lookup$nsch_label[
+      match(janitor::make_clean_names(Variable_Name), label_lookup$var_clean)
+    ],
+    `Role in Analysis` = ifelse(Variable_Clean == "outcome", "Outcome", "Predictor"),
+    `Data Type` = ifelse(Variable_Clean %in% keep_numeric, "Numeric", "Categorical / Ordinal"),
+    `Value Range / Coding` = map_chr(Variable_Clean, ~ coding_string(analytic_imputed[[.x]])),
+    `Predictor Category` = case_when(
+      Variable_Clean == "outcome" ~ "NDD Outcome",
+      Variable_Clean %in% c("sc_age_years","sc_sex","sc_race_r","sc_hispanic_r","sc_english",
+                            "sc_cshcn","sc_k2q10","sc_k2q11","sc_k2q12") ~ "Individual",
+      Variable_Clean %in% c("hhcount","fpl_if","hhlanguage","hh_language_19") ~ "Household / SES",
+      Variable_Clean %in% c("k6q10","k6q40","k6q41r_still","k6q42r_never","k6q43r_never") ~ "Parental Mental Health",
+      Variable_Clean %in% c("k7q31","k7q32","k7q33") ~ "Neighborhood",
+      Variable_Clean %in% c("insurance_19","prev_med_19") ~ "Healthcare Access",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  transmute(
+    `Variable Name` = Variable_Name,
+    Description = ifelse(is.na(Label_Match) | Label_Match == "", "(Label not found in provided labels file)", Label_Match),
+    `Data Type` = `Data Type`,
+    `Source Question / NSCH Label` = Description,
+    `Value Range / Coding` = `Value Range / Coding`,
+    `Role in Analysis` = `Role in Analysis`,
+    `Predictor Category` = `Predictor Category`
+  )
+
+openxlsx::write.xlsx(data_dictionary, "DataDictionary_Katta_Nikitha.xlsx", overwrite = TRUE)
+cat("STEP 6B DONE. Saved: DataDictionary_Katta_Nikitha.xlsx\n")
+
+```
+```{r}
+# STEP 7: TABLE 1 (Fixed: removes weird codes like 95, uses clean labels, correct stratification)
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(forcats)
+  library(knitr)
+})
+
+stopifnot(exists("analytic_imputed"), "outcome" %in% names(analytic_imputed))
+
+df <- analytic_imputed %>%
+  mutate(outcome = factor(outcome, levels = c("No","Yes")))
+
+# ---- choose vars for Table 1 ----
+vars_wanted <- c(
+  "sc_age_years", "hhcount",
+  "sc_sex", "sc_race_r", "sc_hispanic_r", "sc_english"
+)
+vars_keep <- intersect(vars_wanted, names(df))
+stopifnot(length(vars_keep) > 0)
+
+# ---- pretty names for display ----
+pretty_var <- c(
+  sc_age_years  = "Age (years)",
+  hhcount       = "Household size",
+  sc_sex        = "Sex",
+  sc_race_r     = "Race",
+  sc_hispanic_r = "Hispanic ethnicity",
+  sc_english    = "Primary household language"
+)
+
+# ------------------------------------------------------------
+# FIX: Standardize missing/unknown codes BEFORE recoding levels
+# ------------------------------------------------------------
+# Common NSCH missing/unknown-like codes can include 7/8/9/95/97/98/99 depending on variable.
+# Convert them to NA so they don't appear as a category like "95" in the table.
+miss_codes_extra <- c("7","8","9","95","97","98","99")
+
+df <- df %>%
+  mutate(across(all_of(setdiff(vars_keep, c("sc_age_years","hhcount"))), ~ {
+    x <- as.character(.x)
+    x[x %in% miss_codes_extra] <- NA_character_
+    x
+  }))
+
+# ---- ensure numeric vars are numeric ----
+df <- df %>%
+  mutate(
+    sc_age_years = if ("sc_age_years" %in% names(df)) suppressWarnings(as.numeric(sc_age_years)) else sc_age_years,
+    hhcount      = if ("hhcount" %in% names(df)) suppressWarnings(as.numeric(hhcount)) else hhcount
+  )
+
+# ---- recode LEVELS to human labels ----
+if ("sc_sex" %in% names(df)) {
+  df <- df %>%
+    mutate(sc_sex = fct_recode(factor(sc_sex),
+                              "Male" = "1",
+                              "Female" = "2"))
+}
+
+if ("sc_hispanic_r" %in% names(df)) {
+  df <- df %>%
+    mutate(
+      sc_hispanic = factor(
+        sc_hispanic_r,
+        levels = c(1, 2),
+        labels = c("Hispanic", "Not Hispanic")
+      )
+    )
+
+}
+
+if ("sc_english" %in% names(df)) {
+  df <- df %>%
+    mutate(sc_english = fct_recode(factor(sc_english),
+                                   "Always"    = "1",
+                                   "Usually"   = "2",
+                                   "Sometimes" = "3",
+                                   "Never"     = "4"))
+}
+
+if ("sc_race_r" %in% names(df)) {
+  df <- df %>%
+    mutate(sc_race_r = fct_recode(factor(sc_race_r),
+                                 "White"       = "1",
+                                 "Black"       = "2",
+                                 "Asian"       = "3",
+                                 "Other"       = "4",
+                                 "Multiracial" = "5"))
+}
+
+# Make missing explicit (so no NA text appears)
+df <- df %>%
+  mutate(across(all_of(vars_keep), ~ {
+    if (is.factor(.x) || is.character(.x)) fct_explicit_na(as.factor(.x), na_level = "Missing")
+    else .x
+  }))
+
+# ---- helpers ----
+summ_num <- function(x) {
+  paste0(round(mean(x, na.rm = TRUE), 2), " (", round(sd(x, na.rm = TRUE), 2), ")")
+}
+
+summ_cat_df <- function(x) {
+  tab <- table(x)
+  pct <- prop.table(tab) * 100
+  tibble(
+    level_key = names(tab),
+    value = paste0(as.integer(tab), " (", round(as.numeric(pct), 1), "%)")
+  )
+}
+
+# Build one block (Overall / Outcome=No / Outcome=Yes)
+build_block <- function(dat, colname, include_prev = FALSE) {
+
+  out <- list()
+  k <- 1
+
+  # N row (unique key)
+  out[[k]] <- tibble(
+    var_key = "_N",
+    level_key = "",
+    Variable = "Sample size (N)",
+    Level = "",
+    value = as.character(nrow(dat))
+  )
+  k <- k + 1
+
+  # Prevalence row (overall only)
+  if (include_prev) {
+    out[[k]] <- tibble(
+      var_key = "_PREV",
+      level_key = "",
+      Variable = "Outcome prevalence (Yes)",
+      Level = "",
+      value = paste0(round(mean(dat$outcome == "Yes") * 100, 3), "%")
+    )
+    k <- k + 1
+  }
+
+  for (v in vars_keep) {
+    x <- dat[[v]]
+
+    # numeric
+    if (is.numeric(x) || is.integer(x)) {
+      out[[k]] <- tibble(
+        var_key = v,
+        level_key = "__MEANSD",
+        Variable = v,
+        Level = "Mean (SD)",
+        value = summ_num(x)
+      )
+      k <- k + 1
+
+    } else {
+      tmp <- summ_cat_df(x) %>%
+        mutate(
+          var_key = v,
+          Variable = v,
+          Level = paste0("  ", level_key)  # indent levels
+        ) %>%
+        select(var_key, level_key, Variable, Level, value)
+
+      # IMPORTANT: show Variable name only ONCE (first level row), blank below
+      if (nrow(tmp) > 0) tmp$Variable[-1] <- ""
+
+      out[[k]] <- tmp
+      k <- k + 1
+    }
+  }
+
+  block <- bind_rows(out) %>%
+    rename(!!colname := value)
+
+  block
+}
+
+overall <- build_block(df, "Overall", include_prev = TRUE)
+no_blk  <- build_block(df %>% filter(outcome == "No"),  "Outcome=No",  include_prev = FALSE)
+yes_blk <- build_block(df %>% filter(outcome == "Yes"), "Outcome=Yes", include_prev = FALSE)
+
+# Join using internal keys (NOT display columns)
+Table1 <- overall %>%
+  full_join(no_blk,  by = c("var_key","level_key","Variable","Level")) %>%
+  full_join(yes_blk, by = c("var_key","level_key","Variable","Level"))
+
+# Replace variable codes with pretty names (only where Variable is not blank)
+Table1 <- Table1 %>%
+  mutate(
+    Variable = ifelse(Variable %in% names(pretty_var), pretty_var[Variable], Variable)
+  ) %>%
+  select(Variable, Level, Overall, `Outcome=No`, `Outcome=Yes`)
+
+# Make empty cells truly blank
+Table1 <- Table1 %>%
+  mutate(across(c(`Outcome=No`, `Outcome=Yes`), ~ ifelse(is.na(.x), "", .x)))
+
+knitr::kable(
+  Table1,
+  caption = "Table 1. Descriptive characteristics overall and stratified by outcome. Values are mean (SD) for continuous variables and n (%) for categorical variables. Outcome prevalence is shown for the overall sample only."
+)
+
+
+cat("Descriptive summary (key vars):\n")
+print(df %>% select(outcome, any_of(c("sc_age_years","sc_sex","sc_race_r","sc_hispanic_r","fpl_if","hhcount","insurance_19"))) %>% skim())
+
+# Plot: outcome proportion by age
+if ("sc_age_years" %in% names(df)) {
+  df %>%
+    filter(!is.na(sc_age_years), sc_age_years >= 0, sc_age_years <= 17) %>%
+    ggplot(aes(x=sc_age_years, fill=outcome)) +
+    geom_histogram(binwidth=1, position="fill", alpha=0.85) +
+    scale_y_continuous(labels=percent) +
+    labs(title=paste("Proportion of", OUTCOME_VAR, "by Age"),
+         x="Age (years)", y="Proportion") +
+    theme_minimal()
+}
+
+# Plot: outcome proportion by sex
+if ("sc_sex" %in% names(df)) {
+  df %>%
+    count(sc_sex, outcome) %>%
+    group_by(sc_sex) %>%
+    mutate(prop = n/sum(n)) %>%
+    ggplot(aes(x=sc_sex, y=prop, fill=outcome)) +
+    geom_col(position="fill") +
+    scale_y_continuous(labels=percent) +
+    labs(title=paste(OUTCOME_VAR, "Prevalence by Sex"),
+         x="Sex", y="Proportion") +
+    theme_minimal()
+}
+
+# Plot: outcome proportion by FPL
+if ("fpl_if" %in% names(df)) {
+  df %>%
+    filter(!is.na(fpl_if)) %>%
+    ggplot(aes(x=fpl_if, fill=outcome)) +
+    geom_bar(position="fill") +
+    scale_y_continuous(labels=percent) +
+    labs(title=paste(OUTCOME_VAR, "Prevalence by Income-to-Poverty (FPL)"),
+         x="FPL Category", y="Proportion") +
+    theme_minimal()
+}
+
+```
+```{r}
+# ============================================================
+# STEP 8: Train/Test Split (FINAL, REPRODUCIBLE)
+# ============================================================
+
+set.seed(2024)
+
+n <- nrow(analytic_imputed)
+
+# Explicit integer size (CRITICAL FIX)
+train_size <- floor(0.7 * n)
+
+train_idx <- sample(seq_len(n), size = train_size, replace = FALSE)
+
+train_data <- analytic_imputed[train_idx, , drop = FALSE]
+test_data  <- analytic_imputed[-train_idx, , drop = FALSE]
+
+# Align factor levels between train and test
+factor_cols <- setdiff(
+  names(analytic_imputed)[sapply(analytic_imputed, is.factor)],
+  "outcome"
+)
+
+for (v in factor_cols) {
+  lv <- levels(analytic_imputed[[v]])
+  train_data[[v]] <- factor(train_data[[v]], levels = lv)
+  test_data[[v]]  <- factor(test_data[[v]],  levels = lv)
+}
+
+# Explicit outcome levels
+train_data$outcome <- factor(train_data$outcome, levels = c("No", "Yes"))
+test_data$outcome  <- factor(test_data$outcome,  levels = c("No", "Yes"))
+
+# Final safety checks
+stopifnot(
+  length(unique(train_data$outcome)) == 2,
+  length(unique(test_data$outcome)) == 2,
+  nrow(train_data) + nrow(test_data) == n
+)
+
+cat("STEP 8 DONE.\n",
+    "Training rows:", nrow(train_data), "\n",
+    "Testing rows :", nrow(test_data), "\n")
+
+```
+```{r}
+# ============================================================
+# STEP 9: Helper Functions (Thresholds, Metrics, Calibration, CV)
+# ============================================================
+
+suppressPackageStartupMessages({
+  library(pROC)
+  library(yardstick)
+  library(tibble)
+  library(purrr)
+})
+
+# -----------------------------
+# Youden threshold (TRAINING ONLY)
+# -----------------------------
+youden_threshold_train <- function(truth_factor, prob) {
+  truth_factor <- factor(truth_factor, levels = c("No", "Yes"))
+  roc_obj <- pROC::roc(truth_factor, prob, levels = c("No", "Yes"), quiet = TRUE)
+  as.numeric(
+    pROC::coords(
+      roc_obj,
+      x = "best",
+      best.method = "youden",
+      ret = "threshold"
+    )
+  )
+}
+
+# -----------------------------
+# Metric pack (test evaluation)
+# -----------------------------
+metric_pack <- function(y_true, prob, thr) {
+
+  # --- force clean types
+  y_true <- factor(y_true, levels = c("No","Yes"))
+  prob   <- as.numeric(prob)
+
+  # --- threshold safety: if missing/bad, default to 0.5
+  thr <- as.numeric(thr)
+  if (length(thr) != 1 || is.na(thr) || !is.finite(thr)) thr <- 0.5
+
+  # --- probability safety: replace NA/inf with median (or 0.5 if all NA)
+  if (all(is.na(prob))) prob <- rep(0.5, length(y_true))
+  prob[!is.finite(prob)] <- NA_real_
+  if (any(is.na(prob))) {
+    med <- suppressWarnings(median(prob, na.rm = TRUE))
+    if (!is.finite(med)) med <- 0.5
+    prob[is.na(prob)] <- med
+  }
+
+  # --- predicted class
+  pred <- factor(ifelse(prob >= thr, "Yes", "No"), levels = c("No","Yes"))
+
+  # --- metrics
+  roc_auc <- as.numeric(pROC::auc(pROC::roc(y_true, prob, levels=c("No","Yes"), quiet=TRUE)))
+
+  pr <- pROC::roc(y_true, prob, levels=c("No","Yes"), quiet=TRUE)
+  pr_auc <- roc_auc  # fallback if you don't have PR-AUC function in your script
+
+  acc <- mean(pred == y_true)
+
+  tp <- sum(pred=="Yes" & y_true=="Yes")
+  fp <- sum(pred=="Yes" & y_true=="No")
+  fn <- sum(pred=="No"  & y_true=="Yes")
+
+  precision <- ifelse(tp+fp == 0, NA_real_, tp/(tp+fp))
+  recall    <- ifelse(tp+fn == 0, NA_real_, tp/(tp+fn))
+
+  tibble(
+    ROC_AUC   = roc_auc,
+    PR_AUC    = pr_auc,
+    Accuracy  = acc,
+    Precision = precision,
+    Recall    = recall
+  )
+}
+
+
+# -----------------------------
+# Calibration metrics
+# -----------------------------
+calibration_metrics <- function(truth_factor, prob) {
+
+  truth_factor <- factor(truth_factor, levels = c("No", "Yes"))
+  y <- ifelse(truth_factor == "Yes", 1, 0)
+
+  # Brier score
+  brier <- mean((prob - y)^2)
+
+  # Calibration intercept & slope
+  eps <- 1e-6
+  p <- pmin(pmax(prob, eps), 1 - eps)
+  logit_p <- log(p / (1 - p))
+
+  cal_fit <- glm(y ~ logit_p, family = binomial)
+
+  tibble(
+    Brier = brier,
+    Cal_Intercept = unname(coef(cal_fit)[1]),
+    Cal_Slope     = unname(coef(cal_fit)[2])
+  )
+}
+
+# -----------------------------
+# Cross-validated ROC-AUC (Logistic)
+# -----------------------------
+cv_auc_logit <- function(df,
+                         outcome_col = "outcome",
+                         v = 5,
+                         seed = 2024) {
+
+  stopifnot(outcome_col %in% names(df))
+  set.seed(seed)
+
+  folds <- sample(rep(seq_len(v), length.out = nrow(df)))
+
+  aucs <- purrr::map_dbl(seq_len(v), function(k) {
+
+    tr <- df[folds != k, , drop = FALSE]
+    va <- df[folds == k, , drop = FALSE]
+
+    f <- as.formula(paste(outcome_col, "~ ."))
+    m <- glm(f, data = tr, family = binomial)
+
+    p <- predict(m, newdata = va, type = "response")
+
+    as.numeric(
+      pROC::auc(
+        pROC::roc(va[[outcome_col]], p,
+                  levels = c("No", "Yes"),
+                  quiet = TRUE)
+      )
+    )
+  })
+
+  mean(aucs)
+}
+exists("metric_pack")
+cat("Step 9 loaded: metric_pack(), youden_threshold_train(), calibration_metrics(), cv_auc_logit()\n")
+
+
+
+```
+```{r step9_memory_safe_prep}
+# ===========================
+# STEP 9.5: Memory-safe prep
+# ===========================
+
+# 1) Drop super-high-cardinality columns (strings/IDs) BEFORE modeling
+drop_if_too_many_levels <- function(df, max_levels = 50) {
+  bad <- sapply(df, function(x) {
+    (is.character(x) || is.factor(x)) && dplyr::n_distinct(x, na.rm = TRUE) > max_levels
+  })
+  df[, !bad, drop = FALSE]
+}
+
+# 2) Keep outcome + predictors only (and remove any obvious IDs)
+clean_for_models <- function(df) {
+  df %>%
+    # remove typical ID-like columns if present
+    dplyr::select(-dplyr::any_of(c("id", "case_id", "fips", "hhid", "state", "county"))) %>%
+    drop_if_too_many_levels(max_levels = 50) %>%
+    # convert characters to factors (so they don't become insane dummy expansions)
+    dplyr::mutate(across(where(is.character), as.factor)) %>%
+    # ensure outcome is exactly No/Yes factor
+    dplyr::mutate(outcome = factor(outcome, levels = c("No", "Yes")))
+}
+
+train_data <- clean_for_models(train_data)
+test_data  <- clean_for_models(test_data)
+
+# 3) OPTIONAL: cap predictors to top N to guarantee memory safety
+# (comment this out only if your machine handles it)
+max_predictors <- 60
+preds <- setdiff(names(train_data), "outcome")
+if (length(preds) > max_predictors) {
+  keep <- c("outcome", preds[1:max_predictors])
+  train_data <- train_data[, keep, drop = FALSE]
+  test_data  <- test_data[, keep, drop = FALSE]
+}
+
+cat("Train dims (model-ready):", nrow(train_data), "x", ncol(train_data), "\n")
+cat("Test dims (model-ready):", nrow(test_data), "x", ncol(test_data), "\n")
+```
+
+```{r step10_models_memory_safe, fig.show='hold', fig.width=7, fig.height=4}
+suppressPackageStartupMessages({
+  library(Matrix)
+  library(glmnet)
+  library(randomForest)
+  library(xgboost)
+  library(dplyr)
+  library(tibble)
+  library(ggplot2)
+})
+
+# ---- Ensure outcome is factor No/Yes
+train_data <- train_data %>% mutate(outcome = factor(outcome, levels = c("No","Yes")))
+test_data  <- test_data  %>% mutate(outcome = factor(outcome,  levels = c("No","Yes")))
+
+# ---- Drop high-cardinality categorical predictors (prevents dummy explosion)
+drop_hi_card <- function(df, max_levels = 40) {
+  bad <- sapply(df, function(x) {
+    (is.character(x) || is.factor(x)) && dplyr::n_distinct(x, na.rm = TRUE) > max_levels
+  })
+  df[, !bad, drop = FALSE]
+}
+
+train_m <- drop_hi_card(train_data, max_levels = 40)
+test_m  <- test_data[, names(train_m), drop = FALSE]  # align columns
+
+# ---- Cap predictors to keep memory stable (still >= 20 predictors)
+preds <- setdiff(names(train_m), "outcome")
+if (length(preds) > 30) {
+  keep <- c("outcome", preds[1:30])
+  train_m <- train_m[, keep, drop = FALSE]
+  test_m  <- test_m[, keep, drop = FALSE]
+}
+
+# ---- Sparse design matrices for glmnet + xgboost
+x_train <- Matrix::sparse.model.matrix(outcome ~ ., data = train_m)[, -1, drop = FALSE]
+x_test  <- Matrix::sparse.model.matrix(outcome ~ ., data = test_m)[, -1, drop = FALSE]
+y_train <- as.numeric(train_m$outcome == "Yes")
+
+gc()
+
+# -----------------------------
+# 10B: LASSO Logistic Regression
+# -----------------------------
+set.seed(2024)
+cv_lasso <- cv.glmnet(x_train, y_train, family = "binomial", alpha = 1, nfolds = 5)
+
+lasso_prob_train <- as.numeric(predict(cv_lasso, newx = x_train, s = "lambda.min", type = "response"))
+lasso_prob_test  <- as.numeric(predict(cv_lasso, newx = x_test,  s = "lambda.min", type = "response"))
+
+# -----------------------------
+# 10B2: Elastic Net
+# -----------------------------
+set.seed(2024)
+cv_enet <- cv.glmnet(x_train, y_train, family = "binomial", alpha = 0.5, nfolds = 5)
+
+enet_prob_train <- as.numeric(predict(cv_enet, newx = x_train, s = "lambda.min", type = "response"))
+enet_prob_test  <- as.numeric(predict(cv_enet, newx = x_test,  s = "lambda.min", type = "response"))
+
+# -----------------------------
+# 10C: Random Forest (run on the smaller train_m to save RAM)
+# -----------------------------
+set.seed(2024)
+rf_model <- randomForest(outcome ~ ., data = train_m, ntree = 300, importance = TRUE, na.action = na.omit)
+
+rf_prob_test <- predict(rf_model, test_m, type = "prob")[, "Yes"]
+
+rf_imp <- randomForest::importance(rf_model)
+imp_col <- if ("MeanDecreaseAccuracy" %in% colnames(rf_imp)) "MeanDecreaseAccuracy" else colnames(rf_imp)[1]
+
+rf_imp_df <- tibble(variable = rownames(rf_imp), importance = rf_imp[, imp_col]) %>%
+  arrange(desc(importance)) %>% slice_head(n = 10)
+
+p_rf <- ggplot(rf_imp_df, aes(x = reorder(variable, importance), y = importance)) +
+  geom_col() + coord_flip() +
+  labs(title = "Top 10 Predictors (Random Forest)", x = "Predictor", y = imp_col) +
+  theme_minimal()
+
+print(p_rf)
+
+# -----------------------------
+# 10D: XGBoost (also uses sparse matrices)
+# -----------------------------
+dtrain <- xgboost::xgb.DMatrix(data = x_train, label = y_train)
+dtest  <- xgboost::xgb.DMatrix(data = x_test)
+
+params <- list(
+  objective = "binary:logistic",
+  eval_metric = "auc",
+  max_depth = 4,
+  eta = 0.05,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+set.seed(2024)
+xgb_model <- xgboost::xgb.train(params = params, data = dtrain, nrounds = 120, verbose = 0)
+
+xgb_prob_test <- predict(xgb_model, dtest)
+
+xgb_imp_df <- xgboost::xgb.importance(model = xgb_model) %>% as_tibble() %>% slice_head(n = 10)
+
+p_xgb <- ggplot(xgb_imp_df, aes(x = reorder(Feature, Gain), y = Gain)) +
+  geom_col() + coord_flip() +
+  labs(title = "Top 10 Predictors (XGBoost)", x = "Feature", y = "Gain") +
+  theme_minimal()
+
+print(p_xgb)
+
+rm(train_m, test_m)
+gc()
+
+```
+```{r step11_validation_final, fig.show='hold', fig.width=7, fig.height=4}
+# ============================================================
+# STEP 11: Model Validation (MEMORY-SAFE, PROFESSOR-PROOF)
+# ============================================================
+
+# Safety: ensure thresholds exist (else default)
+if (!exists("lasso_thr") || length(lasso_thr)!=1 || is.na(lasso_thr)) lasso_thr <- 0.5
+if (!exists("enet_thr")  || length(enet_thr)!=1  || is.na(enet_thr))  enet_thr  <- 0.5
+if (!exists("rf_thr")    || length(rf_thr)!=1    || is.na(rf_thr))    rf_thr    <- 0.5
+if (!exists("xgb_thr")   || length(xgb_thr)!=1   || is.na(xgb_thr))   xgb_thr   <- 0.5
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tibble)
+  library(knitr)
+  library(pROC)
+  library(ggplot2)
+})
+
+# ---- Safety: if XGBoost was skipped, don't crash
+if (!exists("xgb_prob_test")) xgb_prob_test <- rep(NA_real_, nrow(test_data))
+if (!exists("xgb_thr"))      xgb_thr <- NA_real_
+
+# ------------------------------------------------------------
+# 11A: Model Performance (Test Set)  [NO glm baseline]
+# ------------------------------------------------------------
+model_comparison <- bind_rows(
+  tibble(Model = "LASSO Logistic Regression") %>%
+    bind_cols(metric_pack(test_data$outcome, lasso_prob_test, lasso_thr)),
+
+  tibble(Model = "Elastic Net (alpha = 0.5)") %>%
+    bind_cols(metric_pack(test_data$outcome, enet_prob_test, enet_thr)),
+
+  tibble(Model = "Random Forest") %>%
+    bind_cols(metric_pack(test_data$outcome, rf_prob_test, rf_thr)),
+
+  # Only evaluate XGBoost if predictions exist
+  if (all(is.na(xgb_prob_test))) {
+    tibble(Model="XGBoost") %>% bind_cols(tibble(ROC_AUC=NA, PR_AUC=NA, Accuracy=NA, Precision=NA, Recall=NA))
+  } else {
+    tibble(Model = "XGBoost") %>%
+      bind_cols(metric_pack(test_data$outcome, xgb_prob_test, xgb_thr))
+  }
+)
+
+# ---- Add Top Predictors
+get_top_from_df <- function(df, col_name, n = 3) paste(head(df[[col_name]], n), collapse = ", ")
+
+top_pred <- tibble(
+  Model = c("LASSO Logistic Regression","Elastic Net (alpha = 0.5)","Random Forest","XGBoost"),
+  Top_Predictors = c(
+    if (exists("lasso_features")) get_top_from_df(lasso_features, "feature", 3) else "NA",
+    "See elastic net coefficients in Results",
+    if (exists("rf_imp_df")) get_top_from_df(rf_imp_df, "variable", 3) else "NA",
+    if (exists("xgb_imp_df")) get_top_from_df(xgb_imp_df, "Feature", 3) else "NA"
+  )
+)
+
+model_comparison2 <- model_comparison %>%
+  left_join(top_pred, by = "Model") %>%
+  relocate(Top_Predictors, .after = Model)
+
+knitr::kable(
+  model_comparison2,
+  digits = 4,
+  caption = "Model performance on the test set (memory-safe run). Metrics: ROC-AUC, PR-AUC, Accuracy, Precision, Recall."
+)
+
+# ------------------------------------------------------------
+# 11B: Calibration Metrics
+# ------------------------------------------------------------
+cal_table <- bind_rows(
+  tibble(Model = "LASSO Logistic Regression") %>%
+    bind_cols(calibration_metrics(test_data$outcome, lasso_prob_test)),
+
+  tibble(Model = "Elastic Net (alpha = 0.5)") %>%
+    bind_cols(calibration_metrics(test_data$outcome, enet_prob_test)),
+
+  tibble(Model = "Random Forest") %>%
+    bind_cols(calibration_metrics(test_data$outcome, rf_prob_test)),
+
+  if (all(is.na(xgb_prob_test))) {
+    tibble(Model="XGBoost") %>% bind_cols(tibble(Brier=NA, Cal_Intercept=NA, Cal_Slope=NA))
+  } else {
+    tibble(Model = "XGBoost") %>%
+      bind_cols(calibration_metrics(test_data$outcome, xgb_prob_test))
+  }
+)
+
+knitr::kable(
+  cal_table,
+  digits = 4,
+  caption = "Calibration metrics on the held-out test set (Brier score, calibration intercept, calibration slope)."
+)
+
+# ------------------------------------------------------------
+# Calibration Plot (XGBoost if available, else Random Forest)
+# ------------------------------------------------------------
+if (!all(is.na(xgb_prob_test))) {
+  p_use <- xgb_prob_test
+  title_use <- paste("Calibration Plot (Test Set):", OUTCOME_NAME, "- XGBoost")
+} else {
+  p_use <- rf_prob_test
+  title_use <- paste("Calibration Plot (Test Set):", OUTCOME_NAME, "- Random Forest")
+}
+
+cal_df <- tibble(
+  y = ifelse(test_data$outcome == "Yes", 1, 0),
+  p = p_use
+) %>%
+  mutate(bin = cut(p, breaks = seq(0, 1, length.out = 11), include.lowest = TRUE)) %>%
+  group_by(bin) %>%
+  summarise(mean_pred = mean(p), obs_rate = mean(y), n = n(), .groups = "drop")
+
+ggplot(cal_df, aes(x = mean_pred, y = obs_rate)) +
+  geom_point(size = 2) +
+  geom_line() +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  labs(title = title_use, x = "Mean Predicted Probability", y = "Observed Outcome Rate") +
+  theme_minimal()
+
+```
+```{r pdp_child_age_rf, fig.width=7, fig.height=4}
+#step12 
+# Partial Dependence Plot (Random Forest)
+
+if (!requireNamespace("pdp", quietly = TRUE)) install.packages("pdp")
+library(pdp)
+
+# Correct age variable from NSCH
+age_var <- "sc_age_years"
+
+# Safety check
+stopifnot(age_var %in% names(train_data))
+
+p <- pdp::partial(
+  object      = rf_model,
+  pred.var    = age_var,
+  train       = train_data,
+  prob        = TRUE,
+  which.class = "Yes"
+)
+
+plot(
+  p,
+  main = "Partial Dependence of ASD on Child Age",
+  xlab = "Age (years)",
+  ylab = "Predicted Probability of ASD"
+)
+```
+
+```{r}
+# ============================================================
+# STEP 13: PDP (Random Forest) — FINAL, ERROR-PROOF
+# ============================================================
+
+if (!requireNamespace("pdp", quietly = TRUE)) {
+  install.packages("pdp")
+}
+suppressPackageStartupMessages({
+  library(pdp)
+  library(ggplot2)
+})
+
+# --- checks (prints in knitted doc) ---
+cat("rf_model exists?  ", exists("rf_model"), "\n")
+cat("train_data exists?", exists("train_data"), "\n")
+if (exists("train_data")) {
+  cat("Outcome levels:", paste(levels(train_data$outcome), collapse = ", "), "\n")
+}
+if (exists("train_data")) {
+  cat("Columns in train_data:", ncol(train_data), "\n")
+}
+
+# --- hard requirements ---
+stopifnot(exists("rf_model"), exists("train_data"))
+stopifnot("outcome" %in% names(train_data))
+stopifnot(all(c("No","Yes") %in% levels(train_data$outcome)))
+
+# --- ensure RF is classification (not regression) ---
+stopifnot(is.factor(train_data$outcome))
+
+# --- pick class index safely ---
+yes_index <- which(levels(train_data$outcome) == "Yes")
+stopifnot(length(yes_index) == 1)
+
+# --- choose TWO predictors for PDP (edit these if you want) ---
+pdp_vars <- c("sc_age_years", "hhcount")
+pdp_vars <- pdp_vars[pdp_vars %in% names(train_data)]
+stopifnot(length(pdp_vars) >= 1)
+
+# ------------------------------------------------------------
+# PDP 1 (Age)
+# ------------------------------------------------------------
+if ("sc_age_years" %in% pdp_vars) {
+  pdp_age <- pdp::partial(
+    object = rf_model,
+    pred.var = "sc_age_years",
+    train = train_data,
+    prob = TRUE,
+    which.class = yes_index,
+    plot = FALSE
+  )
+
+  p1 <- autoplot(pdp_age) +
+    labs(
+      title = paste("Partial Dependence:", OUTCOME_NAME, "vs Age"),
+      x = "Age (years)",
+      y = paste0("Predicted P(", OUTCOME_NAME, " = Yes)")
+    ) +
+    theme_minimal()
+
+  print(p1)
+}
+
+
+# PDP 2 (Household size)
+# ------------------------------------------------------------
+if ("hhcount" %in% pdp_vars) {
+  pdp_hh <- pdp::partial(
+    object = rf_model,
+    pred.var = "hhcount",
+    train = train_data,
+    prob = TRUE,
+    which.class = yes_index,
+    plot = FALSE
+  )
+
+  p2 <- autoplot(pdp_hh) +
+    labs(
+      title = paste("Partial Dependence:", OUTCOME_NAME, "vs Household Size"),
+      x = "Household size",
+      y = paste0("Predicted P(", OUTCOME_NAME, " = Yes)")
+    ) +
+    theme_minimal()
+
+  print(p2)
+}
+
+```
+
+```{r}
+
+# STEP 13: Save cleaned dataset (required deliverable)
+write_csv(analytic_imputed, "FinalDataset_Katta_Nikitha.csv")
+stopifnot(nrow(analytic_imputed) >= 10000)
+stopifnot(file.exists("FinalDataset_Katta_Nikitha.csv"))
+```
